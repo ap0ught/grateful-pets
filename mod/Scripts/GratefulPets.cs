@@ -103,6 +103,7 @@ namespace XRL.World.Parts
 
 		public const string FEEDLOG_PROPERTY = "GratefulPets.FeedLog";
 		public const string DIGESTION_PROPERTY = "GratefulPets.Digestions";
+		public const string CARE_EFFECTS_PROPERTY = "GratefulPets.CareEffects";
 
 		// ------------------------------------------------------------------
 		//  Reward lists (50 slots each, uniform random by slot; repeats weight
@@ -200,7 +201,7 @@ namespace XRL.World.Parts
 			{
 				return true;
 			}
-			return ID == OwnerGetInventoryActionsEvent.ID || ID == InventoryActionEvent.ID || ID == BeginConversationEvent.ID || ID == XRL.World.EndTurnEvent.ID;
+			return ID == OwnerGetInventoryActionsEvent.ID || ID == InventoryActionEvent.ID || ID == BeginConversationEvent.ID || ID == AfterPetEvent.ID || ID == PooledEvent<GetPointsOfInterestEvent>.ID || ID == XRL.World.EndTurnEvent.ID;
 		}
 
 		/// <summary>Fires on the player for every object being twiddled; E.Object is it.</summary>
@@ -260,6 +261,22 @@ namespace XRL.World.Parts
 			return base.HandleEvent(E);
 		}
 
+		public override bool HandleEvent(GetPointsOfInterestEvent E)
+		{
+			if (E != null && E.Actor == ParentObject && E.Zone == ParentObject.CurrentZone)
+			{
+				foreach (GameObject companion in ParentObject.GetCompanions())
+				{
+					if (companion == null || companion.IsInvalid() || !IsPet(companion) || companion.CurrentZone != E.Zone || companion.CurrentCell == null || E.Find(companion) != null)
+					{
+						continue;
+					}
+					E.Add(companion, companion.GetReferenceDisplayName(), "your pet", "GratefulPets.Pet." + companion.BaseID, "at", Cell: companion.CurrentCell, Order: -10);
+				}
+			}
+			return base.HandleEvent(E);
+		}
+
 		public override bool HandleEvent(BeginConversationEvent E)
 		{
 			// "Feed"/"Care" as options under chat — inject into the conversation so
@@ -274,6 +291,18 @@ namespace XRL.World.Parts
 					InjectFeedChoice(E.StartNode);
 					InjectCareChoice(E.StartNode, E.SpeakingWith);
 				}
+			}
+			return base.HandleEvent(E);
+		}
+
+		public override bool HandleEvent(AfterPetEvent E)
+		{
+			// AfterPetEvent is only emitted after a successful petting action, so
+			// ownership/follower status must not be required here. This also covers
+			// wild or otherwise non-player-owned companions that the player pets.
+			if (E != null && E.Actor == ParentObject && E.Object != null && !E.Object.IsInvalid())
+			{
+				ShareCareEffects(E.Object, ParentObject);
 			}
 			return base.HandleEvent(E);
 		}
@@ -400,12 +429,14 @@ namespace XRL.World.Parts
 			}
 
 			bool eat = chosen.GetPart<Tonic>()?.Eat ?? false;
+			Dictionary<string, int> effectsBeforeCare = SnapshotEffects(Pet);
 			// Apply the tonic's real effect to the pet (ApplyExternally, ObjectTarget=pet).
 			bool applied = InventoryActionEvent.Check(chosen, Actor, chosen, "ApplyExternally", Auto: false, OwnershipHandled: false, OverrideEnergyCost: !eat, Forced: false, Silent: false, 0, 0, 0, Pet);
 			if (!applied)
 			{
 				return;
 			}
+			RememberCareEffects(Pet, effectsBeforeCare);
 
 			Actor.UseEnergy(FEED_ENERGY_COST, "Item ApplyTo");
 
@@ -416,6 +447,109 @@ namespace XRL.World.Parts
 				Messaging.XDidYToZ(Pet, "give", null, Actor, heal.t(int.MaxValue, null, null, AsIfKnown: false, Single: true));
 			}
 			TryGiveRobotCellBonus(Actor, Pet);
+		}
+
+		static void RememberCareEffects(GameObject Pet, Dictionary<string, int> Before)
+		{
+			if (Pet == null || Pet.Effects == null)
+			{
+				return;
+			}
+
+			List<string> remembered = new List<string>();
+			string raw = Pet.GetStringProperty(CARE_EFFECTS_PROPERTY);
+			if (!string.IsNullOrEmpty(raw))
+			{
+				remembered.AddRange(raw.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries));
+			}
+
+			foreach (Effect effect in Pet.Effects)
+			{
+				if (effect == null)
+				{
+					continue;
+				}
+				int oldDuration;
+				if (!Before.TryGetValue(effect.ClassName, out oldDuration) || oldDuration != effect.Duration)
+				{
+					string effectKey = effect.ClassName;
+					if (!remembered.Contains(effectKey))
+					{
+						remembered.Add(effectKey);
+					}
+				}
+			}
+			Pet.SetStringProperty(CARE_EFFECTS_PROPERTY, string.Join(",", remembered.ToArray()), RemoveIfNull: true);
+		}
+
+		static Dictionary<string, int> SnapshotEffects(GameObject Object)
+		{
+			Dictionary<string, int> result = new Dictionary<string, int>();
+			if (Object?.Effects == null)
+			{
+				return result;
+			}
+			foreach (Effect effect in Object.Effects)
+			{
+				if (effect != null)
+				{
+					result[effect.ClassName] = effect.Duration;
+				}
+			}
+			return result;
+		}
+
+		static void ShareCareEffects(GameObject Pet, GameObject Actor)
+		{
+			string raw = Pet?.GetStringProperty(CARE_EFFECTS_PROPERTY);
+			if (string.IsNullOrEmpty(raw) || Actor == null || Actor.IsInvalid())
+			{
+				return;
+			}
+
+			List<string> stillActive = new List<string>();
+			string[] ids = raw.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+			for (int i = 0; i < ids.Length; i++)
+			{
+				Effect effect = null;
+				Guid id;
+				if (Guid.TryParse(ids[i], out id))
+				{
+					effect = Pet.GetEffect(id); // compatibility with the first implementation
+				}
+				if (effect == null && Pet.Effects != null)
+				{
+					foreach (Effect candidate in Pet.Effects)
+					{
+						if (candidate != null && candidate.ClassName == ids[i])
+						{
+							effect = candidate;
+							break;
+						}
+					}
+				}
+				if (effect == null || effect.Duration <= 0)
+				{
+					continue;
+				}
+				stillActive.Add(effect.ClassName);
+				Effect copy = effect.DeepCopy(Actor);
+				// Effect.DeepCopy copies fields declared by the concrete effect type,
+				// but not the base Effect state. Preserve the live duration/display
+				// name or the copied effect is immediately expired and invisible.
+				copy.Duration = effect.Duration;
+				copy.DisplayName = effect.DisplayName;
+				if (Actor.ApplyEffect(copy))
+				{
+					string name = effect.DisplayNameStripped;
+					if (string.IsNullOrEmpty(name))
+					{
+						name = effect.ClassName;
+					}
+					Msg("&g" + PetName(Pet) + " shares " + name + " with you because you cared for it.");
+				}
+			}
+			Pet.SetStringProperty(CARE_EFFECTS_PROPERTY, string.Join(",", stillActive.ToArray()), RemoveIfNull: true);
 		}
 
 		static void DoCareForRobot(GameObject Actor, GameObject Pet)
@@ -655,10 +789,44 @@ namespace XRL.World.Parts
 					Messaging.XDidY(Pet, "wag", Extra: "happily over the " + foodLabel + ". &g\"My favorite!\"");
 			}
 
-			// 3. Consume one.  Stacker cancels Destroy() on stacks and decrements
-			//    StackCount (Stacker.HandleEvent(BeforeDestroyObjectEvent)), so this
-			//    always costs exactly 1 item.
-			FoodItem.Destroy();
+			// 3. Make the pet actually eat the food.  Pets with a Stomach use the
+			//    game's own eat action (stomach, hunger, healing, thirst, satiation
+			//    all apply to the pet) and may refuse (not hungry enough for gross
+			//    food, BeforeConsume cancelled, ...).  Pets without a Stomach
+			//    (robotic pets) just consume it directly.  Only if consumption
+			//    succeeds do we run the routines below.  Corpses bypass this whole
+			//    path via FeedCorpse().
+			bool eaten = false;
+			if (Pet != null && !Pet.IsInvalid() && Pet.GetPart<Stomach>() != null)
+			{
+				try
+				{
+					InventoryActionEvent.Check(FoodItem, Pet, FoodItem, "Eat",
+						Auto: false, OwnershipHandled: false, OverrideEnergyCost: true,
+						Forced: false, Silent: true, EnergyCostOverride: 0);
+				}
+				catch
+				{
+				}
+				if (FoodItem == null || FoodItem.IsInvalid())
+				{
+					eaten = true;
+				}
+			}
+			else
+			{
+				// No stomach: consume directly (stack-safe).
+				try { FoodItem.Destroy(); } catch { }
+				if (FoodItem == null || FoodItem.IsInvalid())
+				{
+					eaten = true;
+				}
+			}
+			if (!eaten)
+			{
+				Msg("&Y" + PetName(Pet) + " won't eat the " + foodLabel + ".");
+				return;
+			}
 
 			// 4. Record the feeding (persists on the pet).  Stored count becomes
 			//    effective-before + 1 at today's day.
@@ -705,7 +873,7 @@ namespace XRL.World.Parts
 			if (robot)
 				Messaging.XDidYToZ(Pet, "disassemble", null, CorpseObj);
 			else
-				Messaging.XDidYToZ(Pet, "tear", "into", CorpseObj);
+				Messaging.XDidYToZ(Pet, "butcher", null, CorpseObj);
 
 			// Unlock "taste for whole bodies" effect after > 20 corpses consumed.
 			digestion.TotalCorpsesConsumed++;
@@ -758,6 +926,10 @@ namespace XRL.World.Parts
 			{
 				if (!CorpseObj.IsInvalid()) CorpseObj.Destroy();
 			}
+
+			// Count this corpse toward the butcher's milestone (every 5 -> 2
+			// treasures + 5 pellets). Feeding a corpse is the pet butchering it.
+			digestion.OnCorpseButchered();
 
 			// Deliver rewards like normal (pellets/digestion) + robot cell bonus.
 			digestion.BeginDigestion(PELLETS_NOW, PELLETS_DIGESTING, CurrentTick());
@@ -1370,7 +1542,7 @@ namespace XRL.World.Parts
 			return base.FireEvent(E);
 		}
 
-		void OnCorpseButchered()
+		public void OnCorpseButchered()
 		{
 			if (ParentObject == null || ParentObject.IsInvalid())
 			{
@@ -1698,6 +1870,8 @@ namespace XRL.World.Parts
 			if (!corpse.IsInvalid()) corpse.Destroy();
 
 			TotalCorpsesConsumed++;
+			// Count toward the butcher's milestone too.
+			OnCorpseButchered();
 			// normal rewards like feeding: real loot if found, else pretend-treasure from list
 			if (loot <= 0)
 			{
